@@ -73,9 +73,10 @@ def on_new(bid):
               lambda d: d.get("status") == "new" and fresh(d.get("createdAt"), 1))
     if not b:
         return
-    chats = (db.collection("tgchats").document(b["site"]).get().to_dict() or {}).get("chats", [])
+    subs = db.collection("tgchats").document(b["site"]).get().to_dict() or {}
     master = f', мастер {b["master"]}' if b.get("master") else ""
-    for chat in chats:
+    # "chats" получают все записи, поле с id мастера (m1, m2...) только его записи
+    for chat in set(subs.get("chats", []) + subs.get(b.get("m", ""), [])):
         send(chat, f'Новая запись: {when(b)}\n{b["svc"]}{master}\n{b["name"]}, {b["phone"]}')
 
 
@@ -100,15 +101,24 @@ def on_start(chat, payload):
         if link and not fresh(link.get("createdAt"), 24):
             ref.delete()
         if link and fresh(link.get("createdAt"), 24):
-            db.collection("tgchats").document(link["site"]).set({"chats": firestore.ArrayUnion([chat])}, merge=True)
+            target = db.collection("tgchats").document(link["site"])
+            unsubscribe(target.get(), chat)  # у одного чата на сайте одна роль: действует последняя ссылка
+            target.set({link.get("m") or "chats": firestore.ArrayUnion([chat])}, merge=True)
             ref.delete()
-            return send(chat, "Подключено. Сюда будут приходить новые записи.\nОтключить: /stop")
+            what = "записи только к вашему мастеру" if link.get("m") else "все новые записи"
+            return send(chat, f"Подключено. Сюда будут приходить {what}.\nОтключить: /stop")
     send(chat, "Ссылка не подошла или устарела. Откройте её заново с сайта или из кабинета.")
 
 
+def unsubscribe(snap, chat):
+    fields = [k for k, v in (snap.to_dict() or {}).items() if isinstance(v, list) and chat in v]
+    if fields:
+        snap.reference.update({k: firestore.ArrayRemove([chat]) for k in fields})
+
+
 def on_stop(chat):
-    for doc in db.collection("tgchats").where(filter=FieldFilter("chats", "array_contains", chat)).stream():
-        doc.reference.update({"chats": firestore.ArrayRemove([chat])})
+    for snap in db.collection("tgchats").stream():
+        unsubscribe(snap, chat)
     for doc in db.collection("bookings").where(filter=FieldFilter("clientChat", "==", chat)).stream():
         doc.reference.update({"clientChat": firestore.DELETE_FIELD})
     send(chat, "Уведомления отключены.")
