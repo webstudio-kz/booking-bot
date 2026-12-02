@@ -1,0 +1,4 @@
+__pycache__/
+.env
+*serviceAccount*.json
+*adminsdk*.json

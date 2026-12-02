@@ -1,0 +1,17 @@
+name: reminders
+on:
+  schedule:
+    - cron: "*/15 * * * *"
+  workflow_dispatch:
+permissions: {}
+jobs:
+  tick:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Call reminder endpoint
+        env:
+          CRON_KEY: ${{ secrets.CRON_KEY }}
+          BOT_URL: ${{ vars.BOT_URL }}
+        run: |
+          if [ -z "$BOT_URL" ] || [ -z "$CRON_KEY" ]; then echo "not configured"; exit 0; fi
+          curl --fail --silent --show-error --max-time 120 --retry 3 -X POST -H "Authorization: Bearer $CRON_KEY" "$BOT_URL/tick"
