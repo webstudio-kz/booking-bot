@@ -11,6 +11,8 @@ import hmac
 import json
 import os
 import re
+import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib import request
 
@@ -23,6 +25,7 @@ CRON_KEY = os.environ["CRON_KEY"].strip()
 ORIGIN = os.environ.get("ALLOWED_ORIGIN", "https://webstudio-kz.github.io")
 BASE_URL = os.environ.get("RENDER_EXTERNAL_URL", "")
 TZ = dt.timezone(dt.timedelta(hours=5))  # Казахстан
+TICK_SECONDS = 300  # как часто бот сам проверяет, кому пора напомнить
 HOOK_SECRET = hashlib.sha256(BOT_TOKEN.encode()).hexdigest()[:32]
 BID = re.compile(r"[a-z0-9-]{1,40}_m\d{1,2}_\d{4}-\d{2}-\d{2}_\d{4}")
 HEX = re.compile(r"[0-9a-f]{32}")
@@ -146,6 +149,18 @@ def tick():
     return sent
 
 
+def ticker():
+    """Своё расписание: cron в GitHub запускается нерегулярно, на него полагаться нельзя."""
+    while True:
+        try:
+            sent = tick()
+            if sent:
+                print("reminders sent:", sent, flush=True)
+        except Exception as e:  # сбой базы не должен останавливать расписание
+            print("tick error:", type(e).__name__, flush=True)
+        time.sleep(TICK_SECONDS)
+
+
 class Handler(BaseHTTPRequestHandler):
     def reply(self, code=200, text="ok"):
         self.send_response(code)
@@ -197,4 +212,5 @@ class Handler(BaseHTTPRequestHandler):
 if __name__ == "__main__":
     if BASE_URL:
         tg("setWebhook", url=BASE_URL + "/tg", secret_token=HOOK_SECRET, allowed_updates=["message"])
+    threading.Thread(target=ticker, daemon=True).start()
     ThreadingHTTPServer(("0.0.0.0", int(os.environ.get("PORT", 10000))), Handler).serve_forever()
