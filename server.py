@@ -34,6 +34,37 @@ firebase_admin.initialize_app(credentials.Certificate(json.loads(os.environ["FIR
 db = firestore.client()
 
 
+# сообщения клиенту; персоналу всегда по-русски
+TEXTS = {
+    "ru": {
+        "connected": "Готово! Напомню о визите {when} ({svc}) примерно за 2 часа.\nОтключить: /stop",
+        "reminder": "Напоминание: вы записаны {when}, {svc}. Ждём вас!",
+        "cancel_btn": "Отменить запись", "confirm": "Точно отменить запись {when}?", "confirm_btn": "Да, отменить",
+        "cancelled_self": "Запись {when} отменена. Чтобы выбрать другое время, зайдите на сайт.",
+        "cancelled_salon": "Ваша запись {when} отменена. Чтобы выбрать другое время, зайдите на сайт.",
+        "gone": "Эта запись уже отменена или недоступна.", "too_late": "Отменить уже нельзя. Позвоните в салон.",
+        "at": " в ",
+    },
+    "kk": {
+        "connected": "Дайын! {when} келетініңізді ({svc}) шамамен 2 сағат бұрын еске саламын.\nӨшіру: /stop",
+        "reminder": "Еске салу: сіз {when} жазылғансыз, {svc}. Сізді күтеміз!",
+        "cancel_btn": "Жазылудан бас тарту", "confirm": "{when} жазылудан бас тартасыз ба?", "confirm_btn": "Иә, бас тартамын",
+        "cancelled_self": "{when} жазылу тоқтатылды. Басқа уақыт таңдау үшін сайтқа кіріңіз.",
+        "cancelled_salon": "{when} жазылуыңыз тоқтатылды. Басқа уақыт таңдау үшін сайтқа кіріңіз.",
+        "gone": "Бұл жазылу тоқтатылған немесе қолжетімсіз.", "too_late": "Енді бас тарту мүмкін емес. Салонға қоңырау шалыңыз.",
+        "at": ", сағат ",
+    },
+}
+
+
+def say(b, key):
+    """Текст для клиента на языке, на котором он записывался."""
+    t = TEXTS.get((b or {}).get("clientLang"), TEXTS["ru"])
+    if not b or "date" not in b:
+        return t[key]
+    return t[key].format(when=when(b, t["at"]), svc=b.get("svc", ""))
+
+
 def tg(method, **data):
     req = request.Request(f"https://api.telegram.org/bot{BOT_TOKEN}/{method}",
                           json.dumps(data).encode(), {"Content-Type": "application/json"})
@@ -52,7 +83,7 @@ def send(chat, text, button=None):
 
 
 def cancel_button(b):
-    return ("Отменить запись", "x:" + b["rk"]) if b.get("rk") else None
+    return (say(b, "cancel_btn"), "x:" + b["rk"]) if b.get("rk") else None
 
 
 def notify_staff(b, title):
@@ -64,9 +95,9 @@ def notify_staff(b, title):
         send(chat, f'{title}: {when(b)}\n{b["svc"]}{master}\n{b["name"]}, {b["phone"]}')
 
 
-def when(b):
+def when(b, at=" в "):
     d = dt.date.fromisoformat(b["date"])
-    return f'{d:%d.%m} в {b["t"][:2]}:{b["t"][2:]}'
+    return f'{d:%d.%m}{at}{b["t"][:2]}:{b["t"][2:]}'
 
 
 def claim(ref, field, allow):
@@ -99,7 +130,7 @@ def on_cancel(bid):
     if not b:
         return
     if b.get("clientChat"):
-        send(b["clientChat"], f'Ваша запись {when(b)} отменена. Чтобы выбрать другое время, зайдите на сайт.')
+        send(b["clientChat"], say(b, "cancelled_salon"))
     notify_staff(b, "Запись отменена")
 
 
@@ -132,24 +163,26 @@ def on_button(chat, data):
     found = list(db.collection("bookings").where(filter=FieldFilter("rk", "==", code)).limit(1).stream())
     b = found[0].to_dict() if found else None
     if not b or b.get("clientChat") != chat or b.get("status") != "new":
-        return send(chat, "Эта запись уже отменена или недоступна.")
+        return send(chat, say(b, "gone"))
     if kind == "x":  # второй шаг, чтобы не отменить случайным нажатием
-        return send(chat, f'Точно отменить запись {when(b)}?', ("Да, отменить", "y:" + code))
+        return send(chat, say(b, "confirm"), (say(b, "confirm_btn"), "y:" + code))
     done = client_cancel(found[0].reference, chat)
     if not done:
-        return send(chat, "Отменить уже нельзя. Позвоните в салон.")
-    send(chat, f'Запись {when(done)} отменена. Чтобы выбрать другое время, зайдите на сайт.')
+        return send(chat, say(b, "too_late"))
+    send(chat, say(done, "cancelled_self"))
     notify_staff(done, "Клиент отменил запись")
 
 
 def on_start(chat, payload):
     kind, _, code = payload.partition("_")
+    code, _, lang = code.partition("_")  # сайт на казахском добавляет _kk
     if kind == "c" and HEX.fullmatch(code):  # клиент: напоминание о визите
         found = list(db.collection("bookings").where(filter=FieldFilter("rk", "==", code)).limit(1).stream())
         if found and found[0].to_dict().get("status") == "new":
-            found[0].reference.update({"clientChat": chat})
-            b = found[0].to_dict()
-            return send(chat, f'Готово! Напомню о визите {when(b)} ({b["svc"]}) примерно за 2 часа.\nОтключить: /stop', cancel_button(b))
+            lang = "kk" if lang == "kk" else "ru"
+            found[0].reference.update({"clientChat": chat, "clientLang": lang})
+            b = dict(found[0].to_dict(), clientLang=lang)
+            return send(chat, say(b, "connected"), cancel_button(b))
     if kind == "m" and HEX.fullmatch(code):  # мастер: код из кабинета, действует сутки
         ref = db.collection("tglinks").document(code)
         link = ref.get().to_dict()
@@ -199,7 +232,7 @@ def tick():
                 continue
             if dt.timedelta(0) < start - now <= dt.timedelta(minutes=135):
                 b = claim(doc.reference, "remindedAt", lambda x: x.get("status") == "new")
-                if b and send(b["clientChat"], f'Напоминание: вы записаны {when(b)}, {b["svc"]}. Ждём вас!', cancel_button(b)):
+                if b and send(b["clientChat"], say(b, "reminder"), cancel_button(b)):
                     sent += 1
     return sent
 
