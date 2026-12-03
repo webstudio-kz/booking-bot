@@ -45,8 +45,23 @@ def tg(method, **data):
         return False
 
 
-def send(chat, text):
-    return tg("sendMessage", chat_id=chat, text=text)
+def send(chat, text, button=None):
+    """button = (надпись, callback_data): кнопка под сообщением."""
+    extra = {"reply_markup": {"inline_keyboard": [[{"text": button[0], "callback_data": button[1]}]]}} if button else {}
+    return tg("sendMessage", chat_id=chat, text=text, **extra)
+
+
+def cancel_button(b):
+    return ("Отменить запись", "x:" + b["rk"]) if b.get("rk") else None
+
+
+def notify_staff(b, title):
+    """Владелец и мастер этой записи."""
+    subs = db.collection("tgchats").document(b["site"]).get().to_dict() or {}
+    master = f', мастер {b["master"]}' if b.get("master") else ""
+    # "chats" получают все записи, поле с id мастера (m1, m2...) только его записи
+    for chat in set(subs.get("chats", []) + subs.get(b.get("m", ""), [])):
+        send(chat, f'{title}: {when(b)}\n{b["svc"]}{master}\n{b["name"]}, {b["phone"]}')
 
 
 def when(b):
@@ -74,20 +89,57 @@ def fresh(ts, hours):
 def on_new(bid):
     b = claim(db.collection("bookings").document(bid), "notifiedAt",
               lambda d: d.get("status") == "new" and fresh(d.get("createdAt"), 1))
-    if not b:
-        return
-    subs = db.collection("tgchats").document(b["site"]).get().to_dict() or {}
-    master = f', мастер {b["master"]}' if b.get("master") else ""
-    # "chats" получают все записи, поле с id мастера (m1, m2...) только его записи
-    for chat in set(subs.get("chats", []) + subs.get(b.get("m", ""), [])):
-        send(chat, f'Новая запись: {when(b)}\n{b["svc"]}{master}\n{b["name"]}, {b["phone"]}')
+    if b:
+        notify_staff(b, "Новая запись")
 
 
 def on_cancel(bid):
     b = claim(db.collection("bookings").document(bid), "cancelNotifiedAt",
-              lambda d: d.get("status") == "canceled" and d.get("clientChat"))
-    if b:
+              lambda d: d.get("status") == "canceled" and starts_at(d) > dt.datetime.now(TZ))
+    if not b:
+        return
+    if b.get("clientChat"):
         send(b["clientChat"], f'Ваша запись {when(b)} отменена. Чтобы выбрать другое время, зайдите на сайт.')
+    notify_staff(b, "Запись отменена")
+
+
+def starts_at(b):
+    return dt.datetime.combine(dt.date.fromisoformat(b["date"]), dt.time(int(b["t"][:2]), int(b["t"][2:])), TZ)
+
+
+def client_cancel(ref, chat):
+    """Отмена самим клиентом: только своя и ещё не начавшаяся запись."""
+    @firestore.transactional
+    def run(tx):
+        snap = ref.get(transaction=tx)
+        b = snap.to_dict() if snap.exists else None
+        if not b or b.get("status") != "new" or b.get("clientChat") != chat or starts_at(b) <= dt.datetime.now(TZ):
+            return None
+        slots = [db.collection("slots").document(str(i)) for i in b.get("slots", [])[:8] if BID.fullmatch(str(i))]
+        # список слотов пришёл из браузера: удаляем только те, что принадлежат этой записи
+        own = [s for s in slots if (s.get(transaction=tx).to_dict() or {}).get("b") == ref.id]
+        for s in own:
+            tx.delete(s)
+        tx.update(ref, {"status": "canceled", "canceledBy": "client", "cancelNotifiedAt": firestore.SERVER_TIMESTAMP})
+        return b
+    return run(db.transaction())
+
+
+def on_button(chat, data):
+    kind, _, code = data.partition(":")
+    if kind not in ("x", "y") or not HEX.fullmatch(code):
+        return
+    found = list(db.collection("bookings").where(filter=FieldFilter("rk", "==", code)).limit(1).stream())
+    b = found[0].to_dict() if found else None
+    if not b or b.get("clientChat") != chat or b.get("status") != "new":
+        return send(chat, "Эта запись уже отменена или недоступна.")
+    if kind == "x":  # второй шаг, чтобы не отменить случайным нажатием
+        return send(chat, f'Точно отменить запись {when(b)}?', ("Да, отменить", "y:" + code))
+    done = client_cancel(found[0].reference, chat)
+    if not done:
+        return send(chat, "Отменить уже нельзя. Позвоните в салон.")
+    send(chat, f'Запись {when(done)} отменена. Чтобы выбрать другое время, зайдите на сайт.')
+    notify_staff(done, "Клиент отменил запись")
 
 
 def on_start(chat, payload):
@@ -97,7 +149,7 @@ def on_start(chat, payload):
         if found and found[0].to_dict().get("status") == "new":
             found[0].reference.update({"clientChat": chat})
             b = found[0].to_dict()
-            return send(chat, f'Готово! Напомню о визите {when(b)} ({b["svc"]}) примерно за 2 часа.\nОтключить: /stop')
+            return send(chat, f'Готово! Напомню о визите {when(b)} ({b["svc"]}) примерно за 2 часа.\nОтключить: /stop', cancel_button(b))
     if kind == "m" and HEX.fullmatch(code):  # мастер: код из кабинета, действует сутки
         ref = db.collection("tglinks").document(code)
         link = ref.get().to_dict()
@@ -141,10 +193,13 @@ def tick():
             d = doc.to_dict()
             if d.get("status") != "new" or not d.get("clientChat") or d.get("remindedAt"):
                 continue
-            start = dt.datetime.combine(day, dt.time(int(d["t"][:2]), int(d["t"][2:])), TZ)
+            try:
+                start = starts_at(d)
+            except (KeyError, ValueError):  # кривое время в одной записи не должно срывать остальные
+                continue
             if dt.timedelta(0) < start - now <= dt.timedelta(minutes=135):
                 b = claim(doc.reference, "remindedAt", lambda x: x.get("status") == "new")
-                if b and send(b["clientChat"], f'Напоминание: вы записаны {when(b)}, {b["svc"]}. Ждём вас!'):
+                if b and send(b["clientChat"], f'Напоминание: вы записаны {when(b)}, {b["svc"]}. Ждём вас!', cancel_button(b)):
                     sent += 1
     return sent
 
@@ -195,6 +250,12 @@ class Handler(BaseHTTPRequestHandler):
                 if not hmac.compare_digest(self.headers.get("X-Telegram-Bot-Api-Secret-Token", "").encode(), HOOK_SECRET.encode()):
                     return self.reply(403, "no")
                 update = json.loads(body)
+                cq = (update.get("callback_query") if isinstance(update, dict) else None) or {}
+                if cq:
+                    tg("answerCallbackQuery", callback_query_id=cq.get("id"))
+                    pressed = ((cq.get("message") or {}).get("chat") or {}).get("id")
+                    if pressed:
+                        on_button(pressed, str(cq.get("data") or ""))
                 msg = (update.get("message") if isinstance(update, dict) else None) or {}
                 text, chat = str(msg.get("text") or ""), (msg.get("chat") or {}).get("id")
                 if chat and text.startswith("/start"):
@@ -211,6 +272,6 @@ class Handler(BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     if BASE_URL:
-        tg("setWebhook", url=BASE_URL + "/tg", secret_token=HOOK_SECRET, allowed_updates=["message"])
+        tg("setWebhook", url=BASE_URL + "/tg", secret_token=HOOK_SECRET, allowed_updates=["message", "callback_query"])
     threading.Thread(target=ticker, daemon=True).start()
     ThreadingHTTPServer(("0.0.0.0", int(os.environ.get("PORT", 10000))), Handler).serve_forever()
